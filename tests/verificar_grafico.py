@@ -1,167 +1,155 @@
-"""Verificação opcional com contexto OpenGL real e eventos simulados.
+"""Verificação GLUT real. Execute da raiz: python tests/verificar_grafico.py.
 
-Execute da pasta do projeto: python tests/verificar_grafico.py
-Gera capturas em capturas/. Não substitui experimentar mouse/teclado físicos.
+As bibliotecas padrão adicionais abaixo servem apenas aos testes e à gravação
+PNG; não são importadas pelo jogo nem pelo cenário.
 """
 
-from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
+import struct
 import sys
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import pygame
 from OpenGL import GL as gl
-from main import Aplicacao, criar_janela
-from desenho import LIMITE_TEXTURAS
-from jogo_2d import COLETA, ENTREGA, Jogo, META_ENTREGAS
+from OpenGL import GLUT as glut
+from janela import criar_janela, ControleJanela
+from jogo.main import Aplicacao as AplicacaoJogo
+from cenario_3d.main import Aplicacao as Aplicacao3D
+from jogo.logica import COLETA, ENTREGA, Jogo
+
+
+def salvar_png(caminho):
+    # Codificação PNG mínima, só para as capturas de teste, sem Pillow/Pygame.
+    largura, altura = 960, 720
+    pixels = bytes(gl.glReadPixels(0, 0, largura, altura, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE))
+    linhas = b"".join(b"\x00" + pixels[y * largura * 4:(y + 1) * largura * 4]
+                      for y in range(altura - 1, -1, -1))
+
+    def bloco(tipo, dados):
+        return (struct.pack(">I", len(dados)) + tipo + dados
+                + struct.pack(">I", zlib.crc32(tipo + dados) & 0xffffffff))
+
+    cabecalho = struct.pack(">2I5B", largura, altura, 8, 6, 0, 0, 0)
+    caminho.write_bytes(b"\x89PNG\r\n\x1a\n" + bloco(b"IHDR", cabecalho)
+                        + bloco(b"IDAT", zlib.compress(linhas)) + bloco(b"IEND", b""))
 
 
 def verificar():
-    app = None
     pasta = Path(__file__).resolve().parents[1] / "capturas"
     pasta.mkdir(exist_ok=True)
+    janela = criar_janela("Verificacao GLUT")
+    controle = None
     try:
-        criar_janela()
-        app = Aplicacao()
+        app = AplicacaoJogo()
+        controle = ControleJanela(app, janela)
+        assert glut.glutGetMenu() == app.menu
+        assert glut.glutGet(glut.GLUT_MENU_NUM_ITEMS) == 3
 
-        def quadro(nome=None):
-            pygame.event.pump()
+        def quadro(nome):
             app.desenhar()
             gl.glFinish()
             assert gl.glGetError() == gl.GL_NO_ERROR
-            if nome:
-                pixels = gl.glReadPixels(0, 0, 960, 720, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE)
-                superficie = pygame.image.fromstring(bytes(pixels), (960, 720), "RGBA", True)
-                pygame.image.save(superficie, str(pasta / (nome + ".png")))
-            pygame.display.flip()
+            salvar_png(pasta / (nome + ".png"))
+            glut.glutSwapBuffers()
 
-        def tecla(tecla):
-            app.evento(pygame.event.Event(pygame.KEYDOWN, key=tecla))
-
-        def atualizar(dt=0.05, *pressionadas):
-            teclas = defaultdict(int, {t: 1 for t in pressionadas})
-            app.atualizar(dt, teclas)
+        def atualizar():
+            app.atualizar(0.05, set())
 
         def entrar(area):
             app.jogo.jogador.x, app.jogo.jogador.y = area.x, area.y
             atualizar()
 
-        quadro("menu")
-        tecla(pygame.K_1)
-        atualizar()  # descarta o intervalo da transição
-        x = app.jogo.jogador.x
-        caixas = deepcopy(app.jogo.caixas)
-        atualizar(0.05, pygame.K_RIGHT)
-        assert app.jogo.jogador.x > x
-        assert all(c.retangulo != antes.retangulo for c, antes in zip(app.jogo.caixas, caixas))
-        for _ in range(60):
-            atualizar()
-        assert app.jogo.pontos == 0
+        quadro("home")
+        controle.mouse(glut.GLUT_LEFT_BUTTON, glut.GLUT_DOWN, 480, 544)
+        assert app.tela == "jogo"
+        atualizar()
+        antes_x = app.jogo.jogador.x
+        controle.pressionar_especial(glut.GLUT_KEY_RIGHT, 0, 0)
+        app.atualizar(0.05, controle.teclas)
+        controle.soltar_especial(glut.GLUT_KEY_RIGHT, 0, 0)
+        assert app.jogo.jogador.x > antes_x and not controle.teclas
         quadro("jogo_2d")
         entrar(COLETA)
         assert app.jogo.carregando
-        atualizar(0.05, pygame.K_RIGHT)
         quadro("transporte")
-        tecla(pygame.K_p)
         antes = deepcopy(vars(app.jogo))
+        app.estado_menu(glut.GLUT_MENU_IN_USE, 940, 700)
         for _ in range(10):
-            atualizar(1, pygame.K_LEFT)
+            app.atualizar(1, {"left"})
         assert vars(app.jogo) == antes
-        quadro("pausa")
-        tecla(pygame.K_RETURN)
+        app.estado_menu(glut.GLUT_MENU_NOT_IN_USE, 940, 700)
         atualizar()
         atualizar()
         assert app.jogo.caixas != antes["caixas"]
+        controle.pressionar(b'p', 0, 0)
+        controle.soltar(b'p', 0, 0)
+        assert app.jogo.estado == "pausado"
+        antes = deepcopy(vars(app.jogo))
+        app.estado_menu(glut.GLUT_MENU_IN_USE, 0, 0)
+        app.estado_menu(glut.GLUT_MENU_NOT_IN_USE, 0, 0)
+        atualizar()
+        atualizar()
+        assert vars(app.jogo) == antes
+        quadro("pausa")
+        app.tecla('p')
+        atualizar()
         entrar(ENTREGA)
-        assert (app.jogo.entregas, app.jogo.pontos, app.jogo.carregando) == (1, 100, False)
-        for _ in range(10):
-            atualizar()
-        assert app.jogo.entregas == 1
+        assert app.jogo.entregas == 1 and app.jogo.nivel == 2
         quadro("entrega")
+        app.acao_menu(1)
+        assert app.tela == "home"
+        app.acao_menu(0)
+        assert vars(app.jogo) == vars(Jogo())
+        atualizar()
         for vida in (2, 1, 0):
-            entrar(COLETA)
-            assert app.jogo.carregando
             app.jogo.invulneravel = 0
             entrar(app.jogo.caixas[1].retangulo)
             assert app.jogo.vidas == vida
-            assert not app.jogo.carregando and app.jogo.pontos == 100
             if vida == 2:
                 quadro("colisao")
-        assert app.jogo.estado == "fim"
         quadro("fim_de_jogo")
-        tecla(pygame.K_r)
-        assert vars(app.jogo) == vars(Jogo())
+        assert app.jogo.estado == "fim"
+        app.acao_menu(1)
+        assert app.tela == "home"
+        app.acao_menu(0)
+        assert app.tela == "jogo" and app.jogo.estado == "jogando"
         atualizar()
-        for _ in range(META_ENTREGAS):
+        for numero in range(5):
             entrar(COLETA)
             entrar(ENTREGA)
+            if numero == 3:
+                assert app.jogo.nivel == 5 and len(app.jogo.caixas) == 7
+                quadro("nivel_5")
         assert app.jogo.estado == "vitoria" and app.jogo.pontos == 500
-        antes = deepcopy(vars(app.jogo))
-        atualizar(1, pygame.K_LEFT)
-        assert vars(app.jogo) == antes
         quadro("vitoria")
-        tecla(pygame.K_RETURN)
-        assert vars(app.jogo) == vars(Jogo())
-        atualizar()
-        tecla(pygame.K_p)
-        tecla(pygame.K_r)
-        assert vars(app.jogo) == vars(Jogo())
-        # As mesmas opções do fim de jogo também estão disponíveis na vitória.
-        app.jogo.estado = "vitoria"
-        tecla(pygame.K_r)
-        assert vars(app.jogo) == vars(Jogo())
-        app.jogo.estado = "vitoria"
-        tecla(pygame.K_q)
+        app.acao_menu(2)
         assert not app.rodando
-        app.rodando = True
-        tecla(pygame.K_ESCAPE)
-        assert app.tela == "menu"
-        tecla(pygame.K_1)
-        assert vars(app.jogo) == vars(Jogo())
-        tecla(pygame.K_ESCAPE)
-        tecla(pygame.K_2)
-        atualizar()
+
+        app = Aplicacao3D()
         for nome in ("media", "forte", "fraca"):
             quadro("deposito_3d_" + nome)
-            tecla(pygame.K_l)
-        inicial = app.ambiente.posicao_camera()
-        app.evento(pygame.event.Event(pygame.MOUSEMOTION, rel=(220, 35), buttons=(1, 0, 0)))
-        app.evento(pygame.event.Event(pygame.MOUSEWHEEL, y=2))
-        assert app.ambiente.posicao_camera() != inicial
+            app.tecla('l')
+        inicial = vars(app.ambiente).copy()
+        app.mouse(glut.GLUT_LEFT_BUTTON, glut.GLUT_DOWN, 300, 300)
+        app.movimento_mouse(520, 335)
+        app.mouse(glut.GLUT_LEFT_BUTTON, glut.GLUT_UP, 520, 335)
+        app.atualizar(0.05, {"="})
+        assert vars(app.ambiente) != inicial
         quadro("deposito_3d_mouse")
-        anterior = app.ambiente.posicao_camera()
-        atualizar(0.05, pygame.K_LEFT, pygame.K_EQUALS)
-        assert app.ambiente.posicao_camera() != anterior
-        tecla(pygame.K_r)
-        assert app.ambiente.posicao_camera() == inicial
+        app.tecla('r')
+        assert vars(app.ambiente) == inicial
         app.ambiente.girar(150, 0)
         quadro("deposito_3d_paredes")
-        # Alternância repetida detecta vazamento de estado de luz/profundidade.
-        for _ in range(6):
-            tecla(pygame.K_ESCAPE)
-            quadro()
-            tecla(pygame.K_1)
-            quadro()
-            tecla(pygame.K_ESCAPE)
-            tecla(pygame.K_2)
-            quadro()
-        # Exercita descarte de textos variáveis sem crescimento infinito.
-        tecla(pygame.K_ESCAPE)
-        tecla(pygame.K_1)
-        for i in range(110):
-            app.textos.escrever(f"Teste do cache: {i}", 40, 113)
-            quadro()
-        assert len(app.textos.cache) <= LIMITE_TEXTURAS
-        app.evento(pygame.event.Event(pygame.QUIT))
+        app.tecla('\x1b')
         assert not app.rodando
-        print("OK: renderização, controles simulados, transições e cache limitado.")
-        print("Capturas:", pasta)
+        print("OK: janela e fontes GLUT, menu de três opções, controles, física e cenário 3D.")
     finally:
-        if app:
-            app.textos.liberar()
-        pygame.quit()
+        if controle is not None:
+            controle.encerrar()
+        elif glut.glutGetWindow() == janela:
+            glut.glutDestroyWindow(janela)
 
 
 if __name__ == "__main__":

@@ -2,13 +2,15 @@
 
 from copy import deepcopy
 from math import hypot
+from random import Random
 import unittest
 from unittest.mock import patch
 
-from jogo_2d import (Jogo, Retangulo, colidem, ESQUERDA, TOPO, DIREITA, BASE,
+from jogo.logica import (Jogo, Retangulo, colidem, ESQUERDA, TOPO, DIREITA, BASE,
                      DT_MAXIMO, TEMPO_INVULNERAVEL, REAPARECIMENTOS,
-                     COLETA, ENTREGA, META_ENTREGAS, PONTOS_POR_ENTREGA, mover_caixa)
-from ambiente_3d import (Ambiente, CAIXAS, FACES, DISTANCIA_MINIMA, DISTANCIA_MAXIMA,
+                     COLETA, ENTREGA, META_ENTREGAS, PONTOS_POR_ENTREGA, mover_caixa,
+                     AUMENTO_POR_NIVEL)
+from cenario_3d.ambiente import (Ambiente, CAIXAS, FACES, DISTANCIA_MINIMA, DISTANCIA_MAXIMA,
                          ELEVACAO_MINIMA, ELEVACAO_MAXIMA)
 
 
@@ -188,7 +190,7 @@ class TesteJogo(unittest.TestCase):
             caixa = jogo.caixas[0].retangulo
             jogo.jogador.x, jogo.jogador.y = caixa.x, caixa.y
             # Mesmo reaparecendo numa área de interação, o quadro termina no dano.
-            with patch('jogo_2d.REAPARECIMENTOS', ((area.x, area.y),)):
+            with patch('jogo.logica.REAPARECIMENTOS', ((area.x, area.y),)):
                 jogo.atualizar(0.05)
             self.assertEqual((jogo.vidas, jogo.entregas), (2, 2))
             self.assertFalse(jogo.carregando)
@@ -225,13 +227,127 @@ class TesteJogo(unittest.TestCase):
         self.assertEqual(vars(jogo), vars(Jogo()))
 
 
+class TesteDificuldade(unittest.TestCase):
+    def entregar(self, jogo):
+        for area in (COLETA, ENTREGA):
+            jogo.jogador.x, jogo.jogador.y = area.x, area.y
+            jogo.atualizar(0)
+
+    def centralizar(self, caixa):
+        setattr(caixa.retangulo, caixa.eixo, (caixa.minimo + caixa.maximo) / 2)
+        if caixa.limites_transversais:
+            outro = "y" if caixa.eixo == "x" else "x"
+            setattr(caixa.retangulo, outro, sum(caixa.limites_transversais) / 2)
+
+    def test_entregas_sorteiam_aceleram_e_adicionam_sem_teleportar(self):
+        jogo = Jogo()
+        for nivel in range(2, 6):
+            for caixa in jogo.caixas:
+                self.centralizar(caixa)
+            antes = deepcopy(jogo.caixas)
+            self.entregar(jogo)
+            self.assertEqual((jogo.nivel, len(jogo.caixas)), (nivel, nivel + 2))
+            self.assertEqual(jogo.vidas, 3)
+            for antiga, nova in zip(antes, jogo.caixas):
+                self.assertEqual(antiga.retangulo, nova.retangulo)
+                alinhamento = (antiga.velocidade * nova.velocidade +
+                               antiga.velocidade_transversal * nova.velocidade_transversal)
+                self.assertLess(alinhamento / (antiga.rapidez * nova.rapidez), 0.999)
+                self.assertGreater(nova.rapidez, antiga.rapidez)
+                if nivel == 2:
+                    self.assertGreater(abs(nova.velocidade_transversal), 0)
+                    self.assertGreater(abs(nova.velocidade), 0)
+            self.assertAlmostEqual(jogo.caixas[0].rapidez,
+                                   155 * (1 + AUMENTO_POR_NIVEL * (nivel - 1)))
+        for caixa in jogo.caixas:
+            self.centralizar(caixa)
+        antes = deepcopy(jogo.caixas)
+        self.entregar(jogo)
+        self.assertEqual(jogo.estado, "vitoria")
+        self.assertEqual(jogo.caixas, antes)
+        jogo.reiniciar()
+        self.assertEqual(vars(jogo), vars(Jogo()))
+
+    def test_regioes_inteiras_sao_seguras_e_reflexoes_preservam_rapidez(self):
+        areas = [COLETA, ENTREGA] + [Retangulo(x, y, 36, 36) for x, y in REAPARECIMENTOS]
+        # Sementes reproduzíveis exercitam várias combinações sem teste instável.
+        for semente in range(12):
+            with patch("jogo.logica.choice", Random(semente).choice):
+                jogo = Jogo()
+                for _ in range(4):
+                    self.entregar(jogo)
+                    for caixa in jogo.caixas:
+                        varrido = deepcopy(caixa.retangulo)
+                        outro = "y" if caixa.eixo == "x" else "x"
+                        limites = {caixa.eixo: (caixa.minimo, caixa.maximo),
+                                   outro: caixa.limites_transversais}
+                        varrido.x, varrido.y = limites["x"][0], limites["y"][0]
+                        varrido.largura += limites["x"][1] - varrido.x
+                        varrido.altura += limites["y"][1] - varrido.y
+                        self.assertFalse(any(colidem(varrido, area) for area in areas))
+                        self.assertGreaterEqual(varrido.x, ESQUERDA)
+                        self.assertGreaterEqual(varrido.y, TOPO)
+                        self.assertLessEqual(varrido.x + varrido.largura, DIREITA)
+                        self.assertLessEqual(varrido.y + varrido.altura, BASE)
+                        rapidez = caixa.rapidez
+                        for _ in range(300):
+                            mover_caixa(caixa, DT_MAXIMO)
+                            for eixo, (minimo, maximo) in limites.items():
+                                self.assertGreaterEqual(getattr(caixa.retangulo, eixo), minimo)
+                                self.assertLessEqual(getattr(caixa.retangulo, eixo), maximo)
+                            self.assertAlmostEqual(caixa.rapidez, rapidez)
+
+    def test_sorteios_variam_e_mais_angulos_aparecem_nas_fases(self):
+        direcoes = {nivel: set() for nivel in range(2, 6)}
+        for semente in range(40):
+            with patch("jogo.logica.choice", Random(semente).choice):
+                jogo = Jogo()
+                for nivel in range(2, 6):
+                    for caixa in jogo.caixas:
+                        self.centralizar(caixa)
+                    self.entregar(jogo)
+                    caixa = jogo.caixas[0]
+                    direcoes[nivel].add((round(caixa.velocidade / caixa.rapidez, 4),
+                                         round(caixa.velocidade_transversal / caixa.rapidez, 4)))
+        self.assertEqual(len(direcoes[2]), 4)
+        self.assertGreater(len(direcoes[3]), len(direcoes[2]))
+        self.assertGreater(len(direcoes[4]), len(direcoes[3]))
+        self.assertGreater(len(direcoes[5]), len(direcoes[4]))
+
+    def test_nivel_maximo_preserva_dano_pausa_e_movimento_por_tempo(self):
+        resultados = []
+        for fps in (30, 60, 144):
+            with patch("jogo.logica.choice", Random(8).choice):
+                jogo = Jogo()
+                for _ in range(4):
+                    self.entregar(jogo)
+            for _ in range(3 * fps):
+                jogo.atualizar(1 / fps)
+            resultados.append([(c.retangulo.x, c.retangulo.y) for c in jogo.caixas])
+        for resultado in resultados[1:]:
+            for posicao, referencia in zip(resultado, resultados[0]):
+                for atual, esperado in zip(posicao, referencia):
+                    self.assertAlmostEqual(atual, esperado)
+        jogo.alternar_pausa()
+        antes = deepcopy(vars(jogo))
+        jogo.atualizar(5, 1, 1)
+        self.assertEqual(vars(jogo), antes)
+        jogo.alternar_pausa()
+        caixa = jogo.caixas[-1].retangulo
+        jogo.jogador.x, jogo.jogador.y = caixa.x, caixa.y
+        jogo.atualizar(0)
+        self.assertEqual((jogo.vidas, jogo.nivel, jogo.entregas), (2, 5, 4))
+        self.assertEqual(jogo.invulneravel, TEMPO_INVULNERAVEL)
+        self.assertFalse(any(colidem(jogo.jogador, c.retangulo) for c in jogo.caixas))
+
+
 class TesteAmbiente(unittest.TestCase):
     def test_limites_camera_luz_e_restauracao(self):
         ambiente = Ambiente()
         ambiente.girar(800, -800)
         ambiente.aproximar(800)
         self.assertEqual((ambiente.elevacao, ambiente.distancia), (ELEVACAO_MINIMA, DISTANCIA_MINIMA))
-        self.assertGreater(ambiente.posicao_camera()[1], 0)
+        self.assertGreater(ambiente.elevacao, 0)
         ambiente.girar(0, 800)
         ambiente.aproximar(-800)
         self.assertEqual((ambiente.elevacao, ambiente.distancia), (ELEVACAO_MAXIMA, DISTANCIA_MAXIMA))
@@ -240,7 +356,8 @@ class TesteAmbiente(unittest.TestCase):
             ambiente.alternar_luz()
         self.assertEqual(ambiente.luz, luz_inicial)
         ambiente.restaurar_camera()
-        self.assertEqual(ambiente.posicao_camera(), Ambiente().posicao_camera())
+        self.assertEqual((ambiente.angulo, ambiente.elevacao, ambiente.distancia),
+                         (Ambiente().angulo, Ambiente().elevacao, Ambiente().distancia))
 
     def test_cinco_caixas_separadas_e_normais_para_fora(self):
         self.assertEqual(len(CAIXAS), 5)
